@@ -1,0 +1,271 @@
+<!doctype html>
+<html lang="id">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <title>PZEM Dashboard (MQTT)</title>
+
+  <!-- Chart.js CDN -->
+  <script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.0/dist/chart.umd.min.js"></script>
+  <!-- Paho MQTT JavaScript client CDN -->
+  <script src="https://cdnjs.cloudflare.com/ajax/libs/paho-mqtt/1.1.0/mqttws31.min.js"></script>
+
+  <style>
+    body {
+      font-family: Inter, system-ui, -apple-system, "Segoe UI", Roboto, "Helvetica Neue", Arial;
+      margin: 0;
+      padding: 20px;
+      background: #f6f8fb;
+      color: #111827;
+    }
+    header {
+      display:flex;
+      align-items:center;
+      justify-content:space-between;
+      gap: 16px;
+      margin-bottom: 18px;
+    }
+    h1 { margin: 0; font-size: 20px; }
+    .status {
+      padding: 6px 10px;
+      border-radius: 10px;
+      font-size: 13px;
+    }
+    .status.connected { background: #e6ffed; color: #056a2f; border:1px solid #bbf0c6; }
+    .status.disconnected { background: #fff0f0; color: #7a1919; border:1px solid #f2c6c6; }
+
+    .grid {
+      display:grid;
+      grid-template-columns: repeat(auto-fit,minmax(220px,1fr));
+      gap: 12px;
+      margin-bottom: 18px;
+    }
+    .card {
+      background: white;
+      border-radius: 10px;
+      padding: 12px;
+      box-shadow: 0 1px 6px rgba(16,24,40,0.06);
+    }
+    .value {
+      font-size: 26px;
+      font-weight: 600;
+    }
+    .label {
+      font-size: 13px;
+      color: #6b7280;
+    }
+
+    .chart-wrap { background:white; padding:12px; border-radius:10px; box-shadow: 0 1px 6px rgba(16,24,40,0.06); }
+
+    footer { margin-top:18px; font-size:13px; color:#6b7280; }
+    .small { font-size: 12px; color:#6b7280; }
+    .raw { white-space:pre-wrap; font-family:monospace; background:#0f172a; color:#e6eef8; padding:10px; border-radius:6px; max-height:120px; overflow:auto; }
+  </style>
+</head>
+<body>
+  <header>
+    <div>
+      <h1>PZEM Dashboard (MQTT)</h1>
+      <div class="small">Topik: <strong id="topic-name">iot/pzem/data</strong></div>
+    </div>
+    <div id="conn-status" class="status disconnected">Terputus</div>
+  </header>
+
+  <section class="grid">
+    <div class="card">
+      <div class="label">Tegangan (V)</div>
+      <div id="val-voltage" class="value">--</div>
+    </div>
+
+    <div class="card">
+      <div class="label">Arus (A)</div>
+      <div id="val-current" class="value">--</div>
+    </div>
+
+    <div class="card">
+      <div class="label">Daya (W)</div>
+      <div id="val-power" class="value">--</div>
+    </div>
+
+    <div class="card">
+      <div class="label">Energi (kWh)</div>
+      <div id="val-energy" class="value">--</div>
+    </div>
+
+    <div class="card">
+      <div class="label">Frekuensi (Hz)</div>
+      <div id="val-freq" class="value">--</div>
+    </div>
+
+    <div class="card">
+      <div class="label">Power Factor (PF)</div>
+      <div id="val-pf" class="value">--</div>
+    </div>
+  </section>
+
+  <section class="chart-wrap">
+    <canvas id="powerChart" height="120"></canvas>
+  </section>
+
+  <section style="margin-top:12px;">
+    <div class="card">
+      <div class="label">Payload terakhir (raw JSON)</div>
+      <div id="raw-json" class="raw">-</div>
+    </div>
+  </section>
+
+  <footer>
+    <div>Instruksi singkat: pastikan broker MQTT mendukung WebSocket. Edit variabel di bawah (MQTT_HOST, MQTT_PORT, TOPIC) jika perlu.</div>
+  </footer>
+
+  <script>
+    // ==== Konfigurasi (ubah sesuai kebutuhan) ====
+    const MQTT_HOST = "broker.emqx.io";   // ganti kalau broker lain (harus support WebSocket)
+    const MQTT_PORT = 8083;               // umumnya 8083 untuk ws plain, 8084 untuk wss (TLS)
+    const MQTT_USE_SSL = false;           // jika pakai wss ubah ke true dan port ke 8084
+    const TOPIC = "iot/pzem/data";        // topik yang diterima dari script Python
+    // ===========================================
+
+    document.getElementById('topic-name').textContent = TOPIC;
+
+    // setting client id random agar tidak bentrok
+    const clientId = "webclient-pzem-" + Math.floor(Math.random()*10000);
+
+    // koneksi ke broker via Paho
+    const host = MQTT_HOST;
+    const port = MQTT_PORT;
+    const path = "/mqtt"; // biasanya untuk EMQX/HiveMQ path /mqtt ; beberapa broker memerlukan path lain
+
+    const client = new Paho.MQTT.Client(host, Number(port), path, clientId);
+
+    // handlers
+    client.onConnectionLost = function(response) {
+      updateConnectionStatus(false, response?.errorMessage || "Koneksi hilang");
+    };
+
+    client.onMessageArrived = function(message) {
+      // pesan diharapkan JSON string
+      try {
+        const payload = JSON.parse(message.payloadString);
+        handlePayload(payload);
+      } catch (err) {
+        console.warn("Payload bukan JSON valid:", message.payloadString);
+        document.getElementById('raw-json').textContent = message.payloadString;
+      }
+    };
+
+    function updateConnectionStatus(connected, note = "") {
+      const el = document.getElementById('conn-status');
+      if (connected) {
+        el.classList.remove('disconnected');
+        el.classList.add('connected');
+        el.textContent = "Terhubung";
+      } else {
+        el.classList.remove('connected');
+        el.classList.add('disconnected');
+        el.textContent = "Terputus" + (note ? " — " + note : "");
+      }
+    }
+
+    // connect options
+    const options = {
+      useSSL: MQTT_USE_SSL,
+      timeout: 5,
+      onSuccess: function() {
+        console.log("Connected to MQTT websocket broker");
+        updateConnectionStatus(true);
+        client.subscribe(TOPIC);
+      },
+      onFailure: function(err) {
+        console.error("Gagal konek:", err);
+        updateConnectionStatus(false, (err?.errorMessage || JSON.stringify(err)));
+      }
+    };
+
+    // start connect
+    try {
+      client.connect(options);
+    } catch (e) {
+      console.error("Exception saat connect:", e);
+      updateConnectionStatus(false, e.message);
+    }
+
+    // ====== Chart setup ======
+    const ctx = document.getElementById('powerChart').getContext('2d');
+    const labels = [];
+    const dataPoints = []; // daya (W)
+    const maxPoints = 30;
+
+    const chart = new Chart(ctx, {
+      type: 'line',
+      data: {
+        labels: labels,
+        datasets: [{
+          label: 'Daya (W)',
+          data: dataPoints,
+          tension: 0.3,
+          fill: true,
+          pointRadius: 2,
+        }]
+      },
+      options: {
+        responsive: true,
+        plugins: {
+          legend: { display: true }
+        },
+        scales: {
+          x: { display: true, title: { display: false } },
+          y: { display: true, beginAtZero: true }
+        }
+      }
+    });
+
+    // ====== handle incoming payload ======
+    function handlePayload(payload) {
+      // Update cards (guard kalau properti hilang)
+      if (payload.hasOwnProperty('tegangan')) {
+        document.getElementById('val-voltage').textContent = payload.tegangan;
+      }
+      if (payload.hasOwnProperty('arus')) {
+        document.getElementById('val-current').textContent = payload.arus;
+      }
+      if (payload.hasOwnProperty('daya')) {
+        document.getElementById('val-power').textContent = payload.daya;
+        pushChartPoint(payload.daya);
+      }
+      if (payload.hasOwnProperty('energi')) {
+        document.getElementById('val-energy').textContent = payload.energi;
+      }
+      if (payload.hasOwnProperty('frekuensi')) {
+        document.getElementById('val-freq').textContent = payload.frekuensi || payload.frek || payload.frekuensi || payload.frek;
+      }
+      if (payload.hasOwnProperty('pf')) {
+        document.getElementById('val-pf').textContent = payload.pf;
+      }
+
+      // tampilkan JSON raw
+      document.getElementById('raw-json').textContent = JSON.stringify(payload, null, 2);
+    }
+
+    function pushChartPoint(value) {
+      const now = new Date();
+      const label = now.toLocaleTimeString();
+      labels.push(label);
+      dataPoints.push(Number(value) || 0);
+
+      if (labels.length > maxPoints) {
+        labels.shift();
+        dataPoints.shift();
+      }
+      chart.update();
+    }
+
+    // fallback: tampilkan pesan kalau koneksi tidak berhasil setelah beberapa detik
+    setTimeout(() => {
+      if (!client.isConnected()) {
+        updateConnectionStatus(false, "Tidak bisa terhubung (cek WebSocket broker)");
+      }
+    }, 4000);
+  </script>
+</body>
+</html>
